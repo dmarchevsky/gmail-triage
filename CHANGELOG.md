@@ -10,6 +10,11 @@ subjects (`feat:` → Features, `fix:` → Fixes). Text written by hand under
 
 ## [Unreleased]
 
+## [1.2.2] - 2026-12-07
+
+### Fixes
+- Define classification confidence scale and report rules skipped for low confidence
+
 ## [1.2.1] - 2026-10-26
 
 ### Other
