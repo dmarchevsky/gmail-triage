@@ -77,6 +77,11 @@ DEFAULTS: dict[str, Any] = {
         "If the email plausibly matches more than one category, choose the more specific"
         " one — the category whose criteria most narrowly and specifically describe this"
         " email — and note the ambiguity in the rationale.\n"
+        "Set \"confidence\" to how clearly the chosen category's criteria describe this"
+        " email: 0.9-1.0 the criteria explicitly cover it; 0.8-0.89 a clear fit with"
+        " minor doubt; 0.5-0.79 plausible, but another category or \"none\" is nearly as"
+        " likely; below 0.5 a weak guess. Overlap you resolved with an \"Exclude\" note or"
+        " the more-specific rule is not doubt by itself: do not lower confidence for it.\n"
         "Output JSON only, matching the provided schema.\n"
     ),
     "prompt_summary_concise": (

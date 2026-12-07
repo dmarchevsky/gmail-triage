@@ -505,3 +505,66 @@ def test_apply_planned_records_failure_and_continues(auth_client, db_session,
     assert all(a.error for a in by_email[emails["m1"]])       # failed, kept pending
     assert all(not a.executed for a in by_email[emails["m1"]])
     assert all(a.executed for a in by_email[emails["m2"]])    # succeeded
+
+
+# ── Confidence-gated misses are reported, not silent ─────────────────────────
+
+class TestBlockedByConfidence:
+    def test_reports_rule_missed_only_on_confidence(self):
+        rule = rule_with(id=6, match_category_id=5, match_min_confidence=0.8)
+        email = email_with(classification_id=5, confidence=0.72)
+        assert rules_engine.rule_blocked_by_confidence([rule], email) is rule
+
+    def test_none_when_another_rule_matched(self):
+        gated = rule_with(id=1, priority=10, match_category_id=5,
+                          match_min_confidence=0.8)
+        other = rule_with(id=2, priority=20, match_category_id=None)
+        email = email_with(classification_id=5, confidence=0.72)
+        assert rules_engine.rule_blocked_by_confidence([gated, other], email) is None
+
+    def test_none_when_category_differs_or_rule_disabled(self):
+        email = email_with(classification_id=5, confidence=0.72)
+        other_cat = rule_with(match_category_id=6, match_min_confidence=0.8)
+        disabled = rule_with(match_category_id=5, match_min_confidence=0.8, enabled=False)
+        assert rules_engine.rule_blocked_by_confidence([other_cat, disabled], email) is None
+
+    def test_default_rule_ignored(self):
+        gated = rule_with(id=1, match_category_id=5, match_min_confidence=0.8)
+        default = rule_with(id=2, is_default=True, match_min_confidence=0.0,
+                            actions=[{"type": "archive"}])
+        email = email_with(classification_id=5, confidence=0.72)
+        assert rules_engine.rule_blocked_by_confidence([gated, default], email) is gated
+
+
+async def test_below_confidence_miss_is_audited(client, db_session):
+    from app.models import AuditLog, Category
+    cat = Category(name="Ads-lowc", criteria_md="ads")
+    db_session.add(cat)
+    db_session.flush()
+    email = email_with(mid="lowc", classification_id=cat.id, confidence=0.72)
+    db_session.add(email)
+    db_session.commit()
+    rule = rule_with(id=6, match_category_id=cat.id, match_min_confidence=0.8, dry_run=False)
+
+    assert await rules_engine.apply_rules_to_email(db_session, None, email, [rule]) == 0
+    assert email.status == "classified"
+    events = db_session.query(AuditLog).filter_by(event_type="rule_below_confidence").all()
+    assert len(events) == 1
+    assert events[0].payload == {"email_id": email.id, "rule_id": 6,
+                                 "confidence": 0.72, "threshold": 0.8}
+
+
+async def test_below_confidence_reporting_can_be_suppressed(client, db_session):
+    from app.models import AuditLog, Category
+    cat = Category(name="Ads-lowc2", criteria_md="ads")
+    db_session.add(cat)
+    db_session.flush()
+    email = email_with(mid="lowc2", classification_id=cat.id, confidence=0.72)
+    db_session.add(email)
+    db_session.commit()
+    rule = rule_with(id=6, match_category_id=cat.id, match_min_confidence=0.8)
+
+    await rules_engine.apply_rules_to_email(db_session, None, email, [rule],
+                                            report_below_confidence=False)
+    assert db_session.query(AuditLog).filter_by(
+        event_type="rule_below_confidence").count() == 0

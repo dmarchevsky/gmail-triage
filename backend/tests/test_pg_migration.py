@@ -364,3 +364,45 @@ def test_exclude_hard_constraint_prompt_migration_tolerates_trailing_whitespace_
             "SELECT value FROM settings WHERE key = 'prompt_classification_system'"
         )).scalar())
     assert "hard constraints" in value
+
+
+def _prompt_after_upgrade_from(tmp_path, start_rev: str, stored: str | None) -> str:
+    """Upgrade to `start_rev`, optionally overwrite the stored classification
+    prompt, upgrade to head and return the resulting stored prompt."""
+    import json
+
+    from alembic.config import Config as AlembicConfig
+    from sqlalchemy import create_engine, text
+
+    from alembic import command
+    from app.db import BACKEND_DIR
+
+    url = f"sqlite:///{tmp_path}/old.db"
+    cfg = AlembicConfig(str(BACKEND_DIR / "alembic.ini"))
+    cfg.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
+    cfg.set_main_option("sqlalchemy.url", url)
+    command.upgrade(cfg, start_rev)
+    engine = create_engine(url)
+    if stored is not None:
+        with engine.begin() as conn:
+            conn.execute(text(
+                "UPDATE settings SET value = :v WHERE key = 'prompt_classification_system'"
+            ), {"v": json.dumps(stored)})
+    command.upgrade(cfg, "head")
+    with engine.connect() as conn:
+        return json.loads(conn.execute(text(
+            "SELECT value FROM settings WHERE key = 'prompt_classification_system'"
+        )).scalar())
+
+
+def test_confidence_rubric_prompt_migration_updates_previous_default(tmp_path):
+    from app.services.settings_service import DEFAULTS
+
+    value = _prompt_after_upgrade_from(tmp_path, "e4b7c1a9d3f2", None)
+    assert "Set \"confidence\"" in value
+    assert value == DEFAULTS["prompt_classification_system"]
+
+
+def test_confidence_rubric_prompt_migration_preserves_user_edit(tmp_path):
+    value = _prompt_after_upgrade_from(tmp_path, "e4b7c1a9d3f2", "My custom prompt.")
+    assert value == "My custom prompt."

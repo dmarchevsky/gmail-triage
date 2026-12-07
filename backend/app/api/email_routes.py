@@ -261,7 +261,8 @@ async def rerun_rules_bulk(body: BulkEmailIds,
         for email in eligible:
             try:
                 await rules_engine.apply_rules_to_email(session, client, email, rules,
-                                                        label_cache)
+                                                        label_cache,
+                                                        report_below_confidence=False)
                 counts["processed"] += 1
                 if email.status == EmailStatus.actioned.value:
                     counts["actioned"] += 1

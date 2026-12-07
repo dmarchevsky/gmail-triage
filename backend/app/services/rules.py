@@ -49,14 +49,14 @@ def validate_actions(raw_actions: list[dict]) -> list[dict]:
     return [ActionSpec(**a).model_dump(exclude_none=True) for a in raw_actions]
 
 
-def rule_matches(rule: Rule, email: Email) -> bool:
+def rule_matches(rule: Rule, email: Email, *, ignore_confidence: bool = False) -> bool:
     if not rule.enabled:
         return False
     if rule.match_category_id is not None \
             and email.classification_id != rule.match_category_id:
         return False
     confidence = email.confidence if email.confidence is not None else 0.0
-    if confidence < (rule.match_min_confidence or 0.0):
+    if not ignore_confidence and confidence < (rule.match_min_confidence or 0.0):
         return False
     if rule.match_sender_pattern:
         if not sender_matches([rule.match_sender_pattern], email.sender or ""):
@@ -88,6 +88,26 @@ def evaluate_rules(rules: list[Rule], email: Email) -> list[tuple[Rule, dict]]:
         for action in default.actions or []:
             planned.append((default, action))
     return planned
+
+
+def rule_blocked_by_confidence(rules: list[Rule], email: Email) -> Rule | None:
+    """The highest-priority rule that would have acted on this email but for its
+    confidence threshold — reported only when no other (non-default) rule
+    matched, i.e. when the email would otherwise fall through silently."""
+    candidates = sorted((r for r in rules if not r.is_default),
+                        key=lambda r: (r.priority, r.id or 0))
+    if any(rule_matches(r, email) for r in candidates):
+        return None
+    return next((r for r in candidates
+                 if rule_matches(r, email, ignore_confidence=True)), None)
+
+
+def _report_below_confidence(session: Session, email: Email, rule: Rule) -> None:
+    payload = {"email_id": email.id, "rule_id": rule.id,
+               "confidence": round(email.confidence or 0.0, 4),
+               "threshold": rule.match_min_confidence}
+    log.info("rule_below_confidence", **payload)
+    audit(session, "system", "rule_below_confidence", payload)
 
 
 def is_hard_rule(rule: Rule) -> bool:
@@ -132,7 +152,8 @@ async def _execute_action_set(client: GmailClient, label_cache: dict,
 
 async def apply_rules_to_email(session: Session, client: GmailClient | None,
                                email: Email, rules: list[Rule],
-                               label_cache: dict | None = None) -> int:
+                               label_cache: dict | None = None, *,
+                               report_below_confidence: bool = True) -> int:
     """Evaluate rules, persist EmailAction rows. Each rule carries its own
     dry_run flag: live rules execute against Gmail, dry rules only record
     planned actions; one email may get a mix.
@@ -140,9 +161,18 @@ async def apply_rules_to_email(session: Session, client: GmailClient | None,
     All Gmail awaits happen with a clean session, and all DB mutations land in
     one short transaction at the end. Callers processing many emails may pass a
     shared ``label_cache`` to reuse resolved Gmail label ids across calls.
+
+    When a rule for the email's category is skipped only because the
+    classification confidence is under its threshold, a
+    ``rule_below_confidence`` audit event records it (unless
+    ``report_below_confidence`` is False, for bulk re-runs).
     """
+    blocked = rule_blocked_by_confidence(rules, email) if report_below_confidence else None
     planned = evaluate_rules(rules, email)
     if not planned:
+        if blocked is not None:
+            _report_below_confidence(session, email, blocked)
+            session.commit()
         return 0
     if label_cache is None:
         label_cache = {}
@@ -172,6 +202,8 @@ async def apply_rules_to_email(session: Session, client: GmailClient | None,
             log.error("action_execution_failed", email_id=email.id, error=str(e))
 
     # Phase 3: persist the outcome in one short transaction.
+    if blocked is not None:
+        _report_below_confidence(session, email, blocked)
     now = datetime.now(UTC)
     any_executed = bool(live) and live_ok
     email.dry_run = not any_executed  # True only if nothing ran live
